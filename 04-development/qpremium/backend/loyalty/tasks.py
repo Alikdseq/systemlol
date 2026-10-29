@@ -15,25 +15,46 @@ from celery import shared_task
 from django.conf import settings
 from django.utils import timezone
 
+from loyalty.secrets_redact import redact_secrets
+
 logger = logging.getLogger(__name__)
 
 
 def telegram_send_message(telegram_id: int, text: str) -> dict:
-    """Low-level Bot API send. Raises on transport/API failure."""
+    """Low-level Bot API send. Raises on transport/API failure.
+
+    Never raises/logs exceptions that embed the bot token (httpx URL).
+    """
     token = (settings.TELEGRAM_BOT_TOKEN or "").strip()
     if not token:
         return {"skipped": True, "reason": "no_token"}
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {"chat_id": int(telegram_id), "text": text, "disable_web_page_preview": True}
-    with httpx.Client(timeout=20.0) as client:
-        resp = client.post(url, json=payload)
-        if resp.status_code >= 400:
-            logger.warning("telegram send failed: %s %s", resp.status_code, resp.text[:300])
-            resp.raise_for_status()
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(url, json=payload)
+    except httpx.HTTPError as exc:
+        # Connect/timeout — message must not include request URL with token
+        raise RuntimeError(redact_secrets(f"telegram transport: {type(exc).__name__}: {exc}")) from None
+
+    if resp.status_code >= 400:
+        desc = ""
+        try:
+            body = resp.json()
+            desc = str(body.get("description") or body.get("error_code") or "")
+        except Exception:  # noqa: BLE001
+            desc = (resp.text or "")[:200]
+        desc = redact_secrets(desc) or f"HTTP {resp.status_code}"
+        logger.warning("telegram send failed: %s %s", resp.status_code, desc)
+        raise RuntimeError(f"telegram HTTP {resp.status_code}: {desc}")
+
+    try:
         data = resp.json()
-        if not data.get("ok"):
-            raise RuntimeError(f"telegram api error: {data}")
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"telegram invalid json: {type(exc).__name__}") from None
+    if not data.get("ok"):
+        raise RuntimeError(redact_secrets(f"telegram api error: {data}"))
     return {"ok": True, "telegram_id": int(telegram_id)}
 
 
@@ -241,11 +262,12 @@ def process_broadcast(broadcast_id: str):
             delivery.save(update_fields=["status", "sent_at", "error"])
             sent += 1
         except Exception as exc:  # noqa: BLE001 — isolate per delivery
+            safe_err = redact_secrets(str(exc))[:500]
             delivery.status = BroadcastDelivery.Status.FAILED
-            delivery.error = str(exc)[:500]
+            delivery.error = safe_err
             delivery.save(update_fields=["status", "error"])
             failed += 1
-            logger.exception("broadcast delivery failed id=%s", delivery.id)
+            logger.warning("broadcast delivery failed id=%s err=%s", delivery.id, safe_err)
 
     broadcast.sent_count = BroadcastDelivery.objects.filter(
         broadcast=broadcast, status=BroadcastDelivery.Status.SENT
