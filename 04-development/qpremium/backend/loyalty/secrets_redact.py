@@ -17,9 +17,9 @@ def redact_secrets(text: str | None) -> str:
     if not text:
         return ""
     out = str(text)
-    token = (getattr(settings, "TELEGRAM_BOT_TOKEN", None) or "").strip()
-    if token:
-        out = out.replace(token, "***")
     out = _BOT_TOKEN_IN_URL.sub("/bot***:***/", out)
     out = _BOT_TOKEN_BARE.sub("***:***", out)
+    token = (getattr(settings, "TELEGRAM_BOT_TOKEN", None) or "").strip()
+    if token and token in out:
+        out = out.replace(token, "***")
     return out

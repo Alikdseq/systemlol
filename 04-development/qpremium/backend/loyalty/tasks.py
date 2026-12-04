@@ -234,7 +234,10 @@ def send_telegram_message(telegram_id: int, text: str, kind: str = ""):
 
 @shared_task(name="loyalty.tasks.process_broadcast")
 def process_broadcast(broadcast_id: str):
-    """Deliver broadcast to queued deliveries (audience already ADV-filtered)."""
+    """Deliver broadcast to PENDING rows in parallel (Telegram bulk ≤~30 msg/s)."""
+    import asyncio
+
+    from loyalty.broadcast_send import PendingDelivery, deliver_broadcast_async
     from loyalty.models import Broadcast, BroadcastDelivery
 
     try:
@@ -242,39 +245,36 @@ def process_broadcast(broadcast_id: str):
     except Broadcast.DoesNotExist:
         return {"error": "not_found", "id": broadcast_id}
 
-    pending = BroadcastDelivery.objects.filter(
-        broadcast=broadcast, status=BroadcastDelivery.Status.PENDING
+    pending_rows = list(
+        BroadcastDelivery.objects.filter(
+            broadcast=broadcast, status=BroadcastDelivery.Status.PENDING
+        ).values_list("id", "telegram_id")
     )
-    sent = 0
-    failed = 0
-    for delivery in pending.iterator():
-        try:
-            result = telegram_send_message(delivery.telegram_id, broadcast.body)
-            if result.get("skipped"):
-                delivery.status = BroadcastDelivery.Status.FAILED
-                delivery.error = "no_token"
-                delivery.save(update_fields=["status", "error"])
-                failed += 1
-                continue
-            delivery.status = BroadcastDelivery.Status.SENT
-            delivery.sent_at = timezone.now()
-            delivery.error = ""
-            delivery.save(update_fields=["status", "sent_at", "error"])
-            sent += 1
-        except Exception as exc:  # noqa: BLE001 — isolate per delivery
-            safe_err = redact_secrets(str(exc))[:500]
-            delivery.status = BroadcastDelivery.Status.FAILED
-            delivery.error = safe_err
-            delivery.save(update_fields=["status", "error"])
-            failed += 1
-            logger.warning("broadcast delivery failed id=%s err=%s", delivery.id, safe_err)
+    pending = [PendingDelivery(id=row[0], telegram_id=int(row[1])) for row in pending_rows]
+    if not pending:
+        meta = dict(broadcast.meta or {})
+        meta["status"] = "done"
+        meta["failed"] = BroadcastDelivery.objects.filter(
+            broadcast=broadcast, status=BroadcastDelivery.Status.FAILED
+        ).count()
+        meta["pending"] = 0
+        broadcast.sent_count = BroadcastDelivery.objects.filter(
+            broadcast=broadcast, status=BroadcastDelivery.Status.SENT
+        ).count()
+        broadcast.meta = meta
+        broadcast.save(update_fields=["sent_count", "meta"])
+        return {
+            "broadcast_id": broadcast_id,
+            "sent": 0,
+            "failed": 0,
+            "sent_count": broadcast.sent_count,
+            "status": "done",
+        }
 
-    broadcast.sent_count = BroadcastDelivery.objects.filter(
-        broadcast=broadcast, status=BroadcastDelivery.Status.SENT
-    ).count()
-    meta = dict(broadcast.meta or {})
-    meta["status"] = "done"
-    meta["failed"] = failed
-    broadcast.meta = meta
-    broadcast.save(update_fields=["sent_count", "meta"])
-    return {"broadcast_id": broadcast_id, "sent": sent, "failed": failed}
+    return asyncio.run(
+        deliver_broadcast_async(
+            str(broadcast.id),
+            broadcast.body,
+            pending,
+        )
+    )
